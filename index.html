@@ -896,6 +896,11 @@
   });
   installBadges(map);
   const trees = installTrees(map);
+  // A phone can throw the WebGL context away under memory pressure. MapLibre
+  // 4.7 does not rebuild its own state when the context comes back, so reload
+  // the style in full (a diff would see nothing to change); the flood layer
+  // re-adds itself on the style event.
+  map.on("webglcontextrestored", () => { map.setStyle(buildStyle(active), { diff: false }); trees.invalidate(); });
 
   // 2D / 3D toggle, Apple-style: one tap tilts the camera, another flattens it.
   class TiltControl {
