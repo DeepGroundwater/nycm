@@ -194,12 +194,145 @@ export function countReached(thresholds, level) {
   return n;
 }
 
-export function createFlood(map, maplibregl, { metaUrl = "data/flood/metro/index.json", onChange = () => {} } = {}) {
-  const MAX_TILES = 30;              // terrain tiles kept in memory (about 4 MB each)
+// ---- Device limits, cache rules and decode checks (pure, unit-tested) ---------
+
+// Desktop budget vs. phone budget. A terrain tile costs about 8 MB while held
+// (4 MB of decoded pixels, 4 MB of grid) and the painted window is a canvas the
+// GPU also keeps a copy of, so a phone, which gets killed by the OS long before
+// a laptop notices, holds fewer tiles, paints a smaller window and keeps fewer buildings.
+export const LIMITS_DESKTOP = { maxTiles: 30, maxSide: 2048, maxBldTiles: 40, maxBldFeatures: 150000, maxFetches: 6 };
+export const LIMITS_PHONE = { maxTiles: 12, maxSide: 1024, maxBldTiles: 8, maxBldFeatures: 12000, maxFetches: 2 };
+
+/**
+ * Pick the limits for this device. Constrained = a touch screen with a small
+ * display (phones; tablets keep the desktop budget), or a device that says it
+ * has 2 GB of memory or less (navigator.deviceMemory, Chromium only, so it is
+ * only ever used to make the budget smaller, never to trust a large number).
+ */
+export function deviceLimits({ coarse = false, memoryGB = null, shortSide = Infinity } = {}) {
+  const constrained = (coarse && shortSide < 768) || (memoryGB != null && memoryGB <= 2);
+  return { constrained, ...(constrained ? LIMITS_PHONE : LIMITS_DESKTOP) };
+}
+
+/**
+ * Which cached tiles to drop so that at most `cap` remain. `keys` run from
+ * least to most recently used. A tile still loading cannot be dropped (there
+ * is nothing to free) and neither can one in `keep`, the tiles the current view
+ * needs: the cache may exceed `cap` rather than lose a tile that is on screen.
+ */
+export function tilesToEvict(keys, isLoaded, cap, keep = new Set()) {
+  const out = [];
+  let size = keys.length;
+  for (const k of keys) {
+    if (size <= cap) break;
+    if (keep.has(k) || !isLoaded(k)) continue;
+    out.push(k); size--;
+  }
+  return out;
+}
+
+/** How many of the leading tiles (nearest first) fit under a feature cap; at least one. */
+export function tilesWithinFeatureCap(counts, cap) {
+  let total = 0, n = 0;
+  for (const c of counts) { if (n > 0 && total + c > cap) break; total += c; n++; }
+  return n;
+}
+
+/**
+ * Wait before trying again after failure number `attempt` (1, 2, ...), or null
+ * once `max` attempts have failed and the tile should be left alone.
+ */
+export function retryDelay(attempt, { max = 3, base = 1500 } = {}) {
+  return attempt >= max ? null : base * 2 ** (attempt - 1);
+}
+
+/** Terrain PNGs are fully opaque; any other alpha means the decoder altered the pixels. */
+export function isOpaque(px) {
+  for (let i = 3; i < px.length; i += 4) if (px[i] !== 255) return false;
+  return true;
+}
+
+/** Index of the first byte that differs, or -1 when the arrays are identical. */
+export function firstDifference(a, b) {
+  if (a.length !== b.length) return Math.min(a.length, b.length);
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return i;
+  return -1;
+}
+
+// ---- Pixel decoding, with fallbacks for browsers that lack newer APIs ---------
+
+/** A drawing surface: OffscreenCanvas where it exists (iOS Safari 16.4+), else a detached <canvas>. */
+function makeCanvas(w, h) {
+  if (typeof OffscreenCanvas === "function") {
+    try { return new OffscreenCanvas(w, h); } catch { /* fall through to a DOM canvas */ }
+  }
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  return c;
+}
+
+/** Decode a PNG blob to something drawImage accepts. Exact pixels are required, so ask for no colour conversion. */
+async function decodeImage(blob) {
+  try {
+    const bmp = await createImageBitmap(blob, { colorSpaceConversion: "none", premultiplyAlpha: "none" });
+    return { source: bmp, width: bmp.width, height: bmp.height, release: () => bmp.close?.() };
+  } catch { /* no createImageBitmap, or no options object: use an <img> */ }
+  const url = URL.createObjectURL(blob), img = new Image();
+  try {
+    img.src = url;
+    if (img.decode) await img.decode();
+    else await new Promise((ok, no) => { img.onload = ok; img.onerror = () => no(new Error("image failed to load")); });
+    return { source: img, width: img.naturalWidth, height: img.naturalHeight, release: () => URL.revokeObjectURL(url) };
+  } catch (err) { URL.revokeObjectURL(url); throw err; }
+}
+
+/** RGBA bytes of a PNG blob, `w` x `h` (a smaller image leaves the rest transparent). */
+async function blobPixels(blob, w, h, canvas = makeCanvas(w, h)) {
+  const img = await decodeImage(blob);
+  try {
+    const c = canvas.getContext("2d", { willReadFrequently: true });
+    c.clearRect(0, 0, w, h);
+    c.drawImage(img.source, 0, 0);
+    return c.getImageData(0, 0, w, h).data;
+  } finally { img.release(); }
+}
+
+/**
+ * Round-trip a known PNG through the same decode path the tiles use. It catches
+ * a browser that colour-converts, premultiplies or dithers what it decodes. It
+ * cannot see a problem that only a real tile has (for example an embedded
+ * colour profile), which is why every tile is also checked for full opacity.
+ * @returns {Promise<boolean|null>} true exact, false altered, null if a PNG could not be made here
+ */
+export async function selfCheckDecoder() {
+  const n = 16, want = new Uint8ClampedArray(n * n * 4);
+  const edge = [0, 1, 2, 127, 128, 253, 254, 255];
+  for (let i = 0; i < n * n; i++) {
+    want[i * 4] = edge[i % 8]; want[i * 4 + 1] = (i * 37 + 11) & 255; want[i * 4 + 2] = edge[(i >> 3) % 8]; want[i * 4 + 3] = 255;
+  }
+  let blob;
+  try {
+    const cv = makeCanvas(n, n);
+    cv.getContext("2d").putImageData(new ImageData(want, n, n), 0, 0);
+    blob = cv.convertToBlob ? await cv.convertToBlob({ type: "image/png" }) : await new Promise(ok => cv.toBlob(ok, "image/png"));
+  } catch { return null; }
+  if (!blob) return null;
+  return firstDifference(await blobPixels(blob, n, n), want) === -1;
+}
+
+export function createFlood(map, maplibregl, { metaUrl = "data/flood/metro/index.json", onChange = () => {}, limits = null } = {}) {
+  const LIM = limits ?? deviceLimits({
+    coarse: typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches,
+    memoryGB: navigator.deviceMemory ?? null,
+    shortSide: Math.min(screen.width, screen.height),
+  });
+  const MAX_TILES = LIM.maxTiles;    // terrain tiles kept in memory (about 8 MB each with their pixels)
   const MIN_ZOOM = 10.5;             // below this a view always spans too many tiles
   let tooFar = false;                // the view needs more tiles than MAX_TILES: nothing is painted
   const BUILDING_ZOOM = 13;
   let meta = null, base = null, canvas = null, ctx = null, image = null, win = null;
+  let broken = null;                 // why flooding was switched off for good (decoder not exact), or null
+  let moving = false;                // the map is being dragged or zoomed (phones paint a coarser window meanwhile)
   let tideLow = -1.14, tideHigh = 1.02;      // m NAVD88; refined by setTideRange()
   let level = 2.0, on = false, loading = null, popup = null, lastActive = -1, regionId = null;
   const demHave = new Set(), bldHave = new Map();          // which tiles exist on the server
@@ -221,6 +354,57 @@ export function createFlood(map, maplibregl, { metaUrl = "data/flood/metro/index
   }
   const tileUrl = (pattern, x, y) => new URL(pattern.replace("{x}", x).replace("{y}", y), base);
 
+  // Is this browser's PNG decoding exact? Checked once; if not, no water is better than wrong water.
+  function breakFlood(why) {
+    if (broken) return;
+    broken = why;
+    console.warn(`[flood] switched off: ${why}`);
+    removeLayers();
+  }
+  let checked = null;
+  function checkDecoder() {
+    checked ??= selfCheckDecoder().then(ok => {
+      if (ok === false) breakFlood("this browser alters PNG pixels when decoding, so elevations would be wrong");
+      else if (ok === null) console.info("[flood] decoder self-check skipped: cannot encode a test PNG here");
+    }, err => breakFlood(`cannot decode PNG images (${err?.message ?? err})`));
+    return checked;
+  }
+
+  // A failed download is retried on a later paint, a few times with growing
+  // gaps, then left alone so a dead tile cannot loop forever.
+  const fails = new Map();       // "d:x,y" | "b:x,y" -> { n, until }
+  const mayTry = id => { const f = fails.get(id); return !f || Date.now() >= f.until; };
+  function failed(id, what, err) {
+    const n = (fails.get(id)?.n ?? 0) + 1, wait = retryDelay(n);
+    fails.set(id, { n, until: Date.now() + (wait ?? Infinity) });
+    console.warn(`[flood] ${what}`, id, wait === null ? "gave up" : `retry in ${wait} ms`, err);
+    if (wait !== null) setTimeout(schedule, wait + 20);
+  }
+
+  // At most LIM.maxFetches tiles download and decode at once: each holds a few MB mid-decode.
+  const queue = []; let running = 0;
+  function pooled(job) {
+    return new Promise((ok, no) => { queue.push({ job, ok, no }); pump(); });
+  }
+  function pump() {
+    while (running < LIM.maxFetches && queue.length) {
+      const { job, ok, no } = queue.shift();
+      running++;
+      job().then(ok, no).finally(() => { running--; pump(); });
+    }
+  }
+
+  let wanted = new Set();        // terrain tiles the current view needs: never evicted, and queued ones no longer needed are skipped
+  const scratch = {};            // one decode canvas reused by every tile (a canvas per tile is slow to free on iOS)
+  async function fetchGrid(tx, ty) {
+    const T = meta.dem.tile, r = await fetch(tileUrl(meta.dem.url, tx, ty));
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    scratch.canvas ??= makeCanvas(T, T);
+    const px = await blobPixels(await r.blob(), T, T, scratch.canvas);
+    if (!isOpaque(px)) { breakFlood("a terrain tile came back with transparency, so its pixels were altered"); return null; }
+    return decodeGrid(px, meta.dem);
+  }
+
   // Terrain tiles load on demand and repaint when they land.
   const source = {
     get tile() { return meta.dem.tile; },
@@ -231,30 +415,28 @@ export function createFlood(map, maplibregl, { metaUrl = "data/flood/metro/index
     },
   };
   function wantTile(tx, ty) {
-    const key = `${tx},${ty}`;
-    if (!demHave.has(key) || dem.has(key)) return;
-    const T = meta.dem.tile;
-    dem.set(key, fetch(tileUrl(meta.dem.url, tx, ty)).then(r => r.blob())
-      .then(b => createImageBitmap(b, { colorSpaceConversion: "none", premultiplyAlpha: "none" }))
-      .then(bmp => {
-        const tmp = new OffscreenCanvas(T, T).getContext("2d", { willReadFrequently: true });
-        tmp.drawImage(bmp, 0, 0);
-        dem.set(key, decodeGrid(tmp.getImageData(0, 0, T, T).data, meta.dem));
-        // Drop the least recently used tiles beyond the cap.
-        for (const k of dem.keys()) { if (dem.size <= MAX_TILES) break; if (!(dem.get(k) instanceof Promise)) dem.delete(k); }
-        schedule();
-      })
-      .catch(err => { dem.delete(key); console.warn("[flood] terrain tile", key, err); }));
+    const key = `${tx},${ty}`, id = `d:${key}`;
+    if (broken || !demHave.has(key) || dem.has(key) || !mayTry(id)) return;
+    dem.set(key, pooled(async () => {
+      if (!wanted.has(key)) { dem.delete(key); return; }          // the view moved on while this waited its turn
+      const grid = await fetchGrid(tx, ty);
+      if (!grid) { dem.delete(key); return; }
+      dem.set(key, grid); fails.delete(id);
+      for (const k of tilesToEvict([...dem.keys()], k => !(dem.get(k) instanceof Promise), MAX_TILES, wanted)) dem.delete(k);
+      schedule();
+    }).catch(err => { dem.delete(key); failed(id, "terrain tile", err); }));
   }
 
   // Buildings by the same tiles; the map source holds whatever the view needs.
   function wantBuildings(keys) {
+    keys = keys.slice(0, LIM.maxBldTiles);       // nearest first: the rest of a wide view stays unbuilt on a phone
     for (const key of keys) {
-      if (!bldHave.has(key) || bld.has(key)) continue;
+      const id = `b:${key}`;
+      if (!bldHave.has(key) || bld.has(key) || !mayTry(id)) continue;
       const [x, y] = key.split(",");
-      bld.set(key, fetch(tileUrl(meta.buildings.url, x, y)).then(r => r.json())
-        .then(fc => { bld.set(key, fc.features); showBuildings(keys); })
-        .catch(err => { bld.delete(key); console.warn("[flood] building tile", key, err); }));
+      bld.set(key, fetch(tileUrl(meta.buildings.url, x, y)).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+        .then(fc => { bld.set(key, fc.features); fails.delete(id); showBuildings(keys); })
+        .catch(err => { bld.delete(key); failed(id, "building tile", err); }));
     }
     showBuildings(keys);
   }
@@ -262,19 +444,25 @@ export function createFlood(map, maplibregl, { metaUrl = "data/flood/metro/index
     const src = map.getSource(SRC_BLDG);
     if (!src) return;
     const ready = keys.filter(k => Array.isArray(bld.get(k)));
-    const sig = ready.join(" ");
+    const use = ready.slice(0, tilesWithinFeatureCap(ready.map(k => bldHave.get(k) ?? bld.get(k).length), LIM.maxBldFeatures));
+    const sig = use.join(" ");
     if (sig === shownBuildings) return;
     shownBuildings = sig;
-    src.setData({ type: "FeatureCollection", features: ready.flatMap(k => bld.get(k)) });
-    for (const k of bld.keys()) if (bld.size > 40 && !keys.includes(k) && Array.isArray(bld.get(k))) bld.delete(k);
+    src.setData({ type: "FeatureCollection", features: use.flatMap(k => bld.get(k)) });
+    for (const k of tilesToEvict([...bld.keys()], k => Array.isArray(bld.get(k)), LIM.maxBldTiles, new Set(keys))) bld.delete(k);
   }
 
   // Paint only what the current view needs: the cost follows the screen, not
   // the size of the dataset. Called when the level changes, the map moves, or a tile arrives.
   function paintWater() {
+    if (broken) return;
     const b = map.getBounds();
+    // While a phone is mid-gesture, paint every other cell: a quarter of the
+    // work, and the full window follows when the gesture ends.
+    const side = moving && LIM.constrained ? LIM.maxSide >> 1 : LIM.maxSide;
     let next = map.getZoom() < MIN_ZOOM ? null
-      : gridWindow(meta, { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() });
+      : gridWindow(meta, { west: b.getWest(), south: b.getSouth(), east: b.getEast(), north: b.getNorth() }, side);
+    if (next && !(next.ow >= 1 && next.oh >= 1 && next.ow <= LIM.maxSide && next.oh <= LIM.maxSide)) next = null;   // never size the canvas to 0 or past the cap
     // A view wider than the tile budget is left blank rather than painted in
     // patches: half a picture of a flood is worse than none.
     tooFar = map.getZoom() < MIN_ZOOM || (next !== null && tilesFor(next, meta.dem.tile).length > MAX_TILES);
@@ -287,6 +475,7 @@ export function createFlood(map, maplibregl, { metaUrl = "data/flood/metro/index
     const moved = !win || next.c0 !== win.c0 || next.r0 !== win.r0 || next.ow !== win.ow || next.oh !== win.oh || next.stride !== win.stride;
     win = next;
     const needed = tilesFor(win, meta.dem.tile);
+    wanted = new Set(needed.map(t => t.join(",")));
     for (const [tx, ty] of needed) wantTile(tx, ty);
     if (canvas.width !== win.ow || canvas.height !== win.oh) {
       canvas.width = win.ow; canvas.height = win.oh;
@@ -297,10 +486,29 @@ export function createFlood(map, maplibregl, { metaUrl = "data/flood/metro/index
     push(moved);
     if (map.getZoom() >= BUILDING_ZOOM - 0.5) wantBuildings(needed.map(t => t.join(",")).filter(k => bldHave.has(k)));
   }
+  function addWater(corners) {
+    map.addSource(SRC_WATER, { type: "canvas", canvas, animate: false, coordinates: corners });
+    map.addLayer({
+      id: SRC_WATER, type: "raster", source: SRC_WATER,
+      paint: { "raster-fade-duration": 0, "raster-resampling": "linear" },
+    }, map.getLayer("city-building-shadow") ? "city-building-shadow" : undefined);
+    return map.getSource(SRC_WATER);
+  }
   function push(moved) {
-    const src = map.getSource(SRC_WATER);
+    let src = map.getSource(SRC_WATER);
     if (!src) return;
-    if (moved && win) src.setCoordinates(win.corners);
+    if (moved && win) {
+      const was = src.tileID?.key;
+      src.setCoordinates(win.corners);
+      // MapLibre files an image/canvas source under the map tile that centres
+      // it, and when new corners change that tile it keeps drawing the old
+      // tile with the new geometry: a screen-filling black quad (first seen
+      // after enabling at zoom 9 and flying in). A fresh source has no old tiles.
+      if (was !== undefined && src.tileID?.key !== was) {
+        map.removeLayer(SRC_WATER); map.removeSource(SRC_WATER);
+        src = addWater(win.corners);
+      }
+    }
     // A paused canvas source only re-uploads its texture while "playing".
     src.play();
     map.once("render", () => src.pause());
@@ -369,11 +577,7 @@ export function createFlood(map, maplibregl, { metaUrl = "data/flood/metro/index
     }
     if (!map.getSource(SRC_WATER)) {
       const [w, s, e, n] = meta.bbox;
-      map.addSource(SRC_WATER, { type: "canvas", canvas, animate: false, coordinates: win?.corners ?? [[w, n], [e, n], [e, s], [w, s]] });
-      map.addLayer({
-        id: SRC_WATER, type: "raster", source: SRC_WATER,
-        paint: { "raster-fade-duration": 0, "raster-resampling": "linear" },
-      }, map.getLayer("city-building-shadow") ? "city-building-shadow" : undefined);
+      addWater(win?.corners ?? [[w, n], [e, n], [e, s], [w, s]]);
       win = null;                // force the new source to take the window's corners
       paintWater();
     }
@@ -418,15 +622,28 @@ export function createFlood(map, maplibregl, { metaUrl = "data/flood/metro/index
   map.on("mouseleave", SRC_BLDG, () => { map.getCanvas().style.cursor = ""; });
   map.on("styledata", ensureLayers);
   map.on("move", schedule);
-  map.on("moveend", schedule);
+  map.on("movestart", () => { moving = true; });
+  map.on("moveend", () => { moving = false; schedule(); });
+  // MapLibre 4.7.1 re-creates its painter after a lost WebGL context but keeps
+  // the old GPU buffers and textures, so this module's layers (and the basemap)
+  // draw nothing until they are rebuilt. Rebuild ours; the page rebuilds the style.
+  map.on("webglcontextrestored", () => {
+    if (!on || !meta || broken) return;
+    removeLayers(); shownBuildings = ""; win = null;
+    ensureLayers();
+  });
 
   return {
     get on() { return on; },
     get level() { return level; },
     get meta() { return meta; },
+    get broken() { return broken; },
     async enable() {
-      on = true;
+      if (broken) throw new Error(`Flood view unavailable: ${broken}`);
+      on = true; fails.clear();
       await load();
+      await checkDecoder();
+      if (broken) { on = false; throw new Error(`Flood view unavailable: ${broken}`); }
       if (!on) return;
       ensureLayers();
       refresh();

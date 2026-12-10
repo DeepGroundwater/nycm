@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { decodeGrid, isWet, classify, paintWindow, singleTile, tilesFor, reachedFromTable, regionAt, gridWindow, seaTint,
          countReached, toCm, ftToM, mToFt,
+         deviceLimits, tilesToEvict, tilesWithinFeatureCap, retryDelay, isOpaque, firstDifference, LIMITS_PHONE, LIMITS_DESKTOP,
          SEA, DRY, NEAR_1, NEAR_2, NEAR_3, WET, WATER } from "../../../js/flood.js";
 
 const DEM = { offset_m: 20, scale: 100, sill_step_m: 0.02 };
@@ -206,4 +207,74 @@ test("countReached uses each building's threshold, strictly", () => {
 test("feet/metre conversion round-trips", () => {
   assert.ok(Math.abs(ftToM(1) - 0.3048) < 1e-12);
   for (const ft of [0, 0.25, 6.5, 14]) assert.ok(Math.abs(mToFt(ftToM(ft)) - ft) < 1e-9);
+});
+
+// ---- Device limits, cache rules, retry, decode checks ----
+
+test("phones get the small budget, desktops and tablets the large one", () => {
+  const phone = deviceLimits({ coarse: true, shortSide: 390 });
+  assert.equal(phone.constrained, true);
+  assert.equal(phone.maxTiles, 12); assert.equal(phone.maxSide, 1024);
+  assert.ok(phone.maxBldTiles < LIMITS_DESKTOP.maxBldTiles && phone.maxBldFeatures < LIMITS_DESKTOP.maxBldFeatures);
+  assert.equal(deviceLimits({ coarse: false, shortSide: 800 }).maxTiles, 30);       // laptop
+  assert.equal(deviceLimits({ coarse: true, shortSide: 820 }).constrained, false);  // tablet
+  assert.equal(deviceLimits().constrained, false);                                  // nothing known: desktop
+});
+
+test("low device memory alone constrains, high memory alone does not", () => {
+  assert.equal(deviceLimits({ memoryGB: 2, shortSide: 1080 }).constrained, true);
+  assert.equal(deviceLimits({ memoryGB: 8, coarse: true, shortSide: 390 }).constrained, true);   // still a phone
+  assert.equal(deviceLimits({ memoryGB: 8, shortSide: 1080 }).constrained, false);
+});
+
+test("the phone window is capped and the tile budget follows it", () => {
+  const meta = { bbox: [-74.27, 40.49, -73.42, 40.92], dem: { width: 17933, height: 11967, tile: 1024 } };
+  const view = { west: -73.75, south: 40.55, east: -73.5, north: 40.75 };       // a wide view
+  const wide = gridWindow(meta, view, LIMITS_PHONE.maxSide);
+  assert.ok(wide.ow <= 1024 && wide.oh <= 1024);
+  const tiles = tilesFor(wide, 1024).length;
+  assert.ok(tiles > LIMITS_PHONE.maxTiles, "too far for a phone");               // would be painted on a laptop
+  assert.ok(tilesFor(gridWindow(meta, view, 2048), 1024).length > LIMITS_PHONE.maxTiles);
+});
+
+test("eviction keeps the cap, oldest first, and spares tiles the view needs", () => {
+  const keys = ["a", "b", "c", "d", "e"];                    // a is least recently used
+  const all = () => true;
+  assert.deepEqual(tilesToEvict(keys, all, 3), ["a", "b"]);
+  assert.deepEqual(tilesToEvict(keys, all, 5), []);
+  assert.deepEqual(tilesToEvict(keys, all, 3, new Set(["a", "b"])), ["c", "d"]);      // a and b are on screen
+  assert.deepEqual(tilesToEvict(keys, all, 0, new Set(keys)), []);                    // never drops what the view needs
+});
+
+test("eviction cannot drop a tile that is still loading", () => {
+  const loading = new Set(["a", "c"]);
+  assert.deepEqual(tilesToEvict(["a", "b", "c", "d"], k => !loading.has(k), 2), ["b", "d"]);
+  assert.deepEqual(tilesToEvict(["a", "b"], k => false, 0), []);
+});
+
+test("building tiles are taken nearest first until the feature cap, at least one", () => {
+  assert.equal(tilesWithinFeatureCap([100, 100, 100], 250), 2);
+  assert.equal(tilesWithinFeatureCap([100, 100, 100], 1000), 3);
+  assert.equal(tilesWithinFeatureCap([5000, 10], 100), 1);   // one oversized tile still shows
+  assert.equal(tilesWithinFeatureCap([], 100), 0);
+});
+
+test("retries back off and then stop", () => {
+  assert.equal(retryDelay(1), 1500);
+  assert.equal(retryDelay(2), 3000);
+  assert.equal(retryDelay(3), null);
+  assert.equal(retryDelay(1, { max: 1 }), null);
+});
+
+test("an opaque RGBA buffer passes and any transparency fails", () => {
+  assert.equal(isOpaque(Uint8ClampedArray.from([1, 2, 3, 255, 4, 5, 6, 255])), true);
+  assert.equal(isOpaque(Uint8ClampedArray.from([1, 2, 3, 255, 4, 5, 6, 254])), false);
+  assert.equal(isOpaque(new Uint8ClampedArray(0)), true);
+});
+
+test("firstDifference locates a changed byte and notices a length mismatch", () => {
+  const a = Uint8ClampedArray.from([1, 2, 3, 4]);
+  assert.equal(firstDifference(a, Uint8ClampedArray.from([1, 2, 3, 4])), -1);
+  assert.equal(firstDifference(a, Uint8ClampedArray.from([1, 2, 4, 4])), 2);
+  assert.notEqual(firstDifference(a, Uint8ClampedArray.from([1, 2, 3])), -1);
 });
